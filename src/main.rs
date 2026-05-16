@@ -1,5 +1,6 @@
 use proconio::input;
 use std::collections::VecDeque;
+use std::time::Instant;
 
 // AHC065: row-pair horizontal loops + column-pair vertical loops.
 //
@@ -17,9 +18,14 @@ use std::collections::VecDeque;
 const N_FIXED: usize = 20;
 const MAX_T: usize = 100_000;
 const INF: usize = 1_000_000_000;
-const ROUTE_SA_TRIALS: usize = 40;
 const ROUTE_EXTRA_ALLOWANCE: usize = 6;
 const ROUTE_SEARCH_MAX_STEPS: usize = 80;
+// 1900ms は比例配分の基準。実行時間制限 2000ms に対して、最後は固定 2ms で攻める。
+const TIME_LIMIT_MS: u128 = 1900;
+const FALLBACK_COMPARE_MS: u128 = 1800;
+const FALLBACK_ROUTE_BUDGET_MS: u128 = 2;
+const HARD_TIME_LIMIT_MS: u128 = 1980;
+const TIME_CHECK_INTERVAL: usize = 4;
 
 #[derive(Clone, Debug)]
 struct XorShift {
@@ -50,6 +56,40 @@ impl XorShift {
     fn next_f64(&mut self) -> f64 {
         const DEN: f64 = (1u64 << 53) as f64;
         ((self.next_u64() >> 11) as f64) / DEN
+    }
+}
+
+
+fn elapsed_ms(start_time: Instant) -> u128 {
+    start_time.elapsed().as_millis()
+}
+
+fn is_time_over(start_time: Instant) -> bool {
+    elapsed_ms(start_time) >= HARD_TIME_LIMIT_MS
+}
+
+fn route_time_budget_ms(start_time: Instant, need: usize, total: usize) -> u128 {
+    let elapsed = elapsed_ms(start_time);
+    if elapsed >= HARD_TIME_LIMIT_MS {
+        return 0;
+    }
+
+    // 1800ms 以降は、1900ms を超えても 0ms にはせず固定 2ms にする。
+    // ただし HARD_TIME_LIMIT_MS は越えないように残り時間で cap する。
+    if elapsed >= FALLBACK_COMPARE_MS {
+        return FALLBACK_ROUTE_BUDGET_MS.min(HARD_TIME_LIMIT_MS - elapsed);
+    }
+
+    // 1800ms 未満は「1900ms までの残り時間 / 残り箱数」で均等配分する。
+    let remaining_ms = TIME_LIMIT_MS.saturating_sub(elapsed);
+    let boxes_left = total.saturating_sub(need).max(1) as u128;
+    let per_box_ms = remaining_ms / boxes_left;
+
+    // 整数除算で 0ms になる場合も、1800ms 未満なら固定 2ms を使う。
+    if per_box_ms > 0 {
+        per_box_ms
+    } else {
+        FALLBACK_ROUTE_BUDGET_MS.min(HARD_TIME_LIMIT_MS - elapsed)
     }
 }
 
@@ -603,6 +643,8 @@ fn select_route_by_local_sa(
     prev_op: Option<Operation>,
     exit: (usize, usize),
     rng: &mut XorShift,
+    start_time: Instant,
+    route_budget_ms: u128,
 ) -> Option<(Vec<Operation>, Vec<Vec<Option<usize>>>, Vec<Option<(usize, usize)>>, Option<Operation>)> {
     let base = build_route_until_need_removed(
         n,
@@ -626,7 +668,20 @@ fn select_route_by_local_sa(
     let mut best = cur.clone();
     let mut best_cost = cur_cost;
 
-    for trial in 0..ROUTE_SA_TRIALS {
+    let start_elapsed = elapsed_ms(start_time);
+    let deadline_ms = (start_elapsed + route_budget_ms).min(HARD_TIME_LIMIT_MS);
+    let mut trial = 0usize;
+
+    // 試行回数上限では止めず、この need に割り当てられた時間を使い切るまで回す。
+    // ただし全体の安全上限 HARD_TIME_LIMIT_MS は常に守る。
+    while route_budget_ms > 0 {
+        if trial % TIME_CHECK_INTERVAL == 0 {
+            let now = elapsed_ms(start_time);
+            if now >= HARD_TIME_LIMIT_MS || now >= deadline_ms {
+                break;
+            }
+        }
+
         let cand = match build_route_until_need_removed(
             n,
             belts,
@@ -642,18 +697,25 @@ fn select_route_by_local_sa(
             max_steps,
         ) {
             Some(v) => v,
-            None => continue,
+            None => {
+                trial += 1;
+                continue;
+            }
         };
 
         // 遠回りしすぎる搬出は評価以前に捨てる。
         if cand.0.len() > base_len + ROUTE_EXTRA_ALLOWANCE {
+            trial += 1;
             continue;
         }
 
         let cand_cost = evaluate_after_route(n, &cand.2, need, cand.0.len(), exit);
-        let temp = 2500.0 * (1.0 - trial as f64 / ROUTE_SA_TRIALS as f64) + 50.0;
-        let accept = cand_cost < cur_cost
-            || rng.next_f64() < (((cur_cost - cand_cost) as f64) / temp).exp();
+        let now = elapsed_ms(start_time);
+        let elapsed_in_route = now.saturating_sub(start_elapsed);
+        let progress = (elapsed_in_route as f64 / route_budget_ms.max(1) as f64).clamp(0.0, 1.0);
+        let temp = 2500.0 * (1.0 - progress) + 50.0;
+        let diff = cur_cost as i64 - cand_cost as i64;
+        let accept = diff > 0 || rng.next_f64() < ((diff as f64) / temp).exp();
         if accept {
             cur = cand.clone();
             cur_cost = cand_cost;
@@ -662,6 +724,7 @@ fn select_route_by_local_sa(
             best = cand;
             best_cost = cand_cost;
         }
+        trial += 1;
     }
 
     Some(best)
@@ -702,6 +765,7 @@ fn calc_score(n: usize, removed: usize, t: usize) -> i64 {
 }
 
 fn solve_horizontal_vertical(input: &Input) -> Answer {
+    let start_time = Instant::now();
     let n = input.n;
     assert_eq!(n, N_FIXED);
 
@@ -735,6 +799,10 @@ fn solve_horizontal_vertical(input: &Input) -> Answer {
     let mut rng = XorShift::new(0x9e37_79b9_7f4a_7c15 ^ input.a[0][0] as u64);
 
     while need < total && ops.len() < MAX_T {
+        if is_time_over(start_time) {
+            break;
+        }
+
         if pos_of_box[need].is_none() {
             need += 1;
             continue;
@@ -748,6 +816,8 @@ fn solve_horizontal_vertical(input: &Input) -> Answer {
             continue;
         }
 
+        let route_budget_ms = route_time_budget_ms(start_time, need, total);
+
         let Some((route, next_grid, next_pos_of_box, next_prev_op)) = select_route_by_local_sa(
             n,
             &belts,
@@ -759,6 +829,8 @@ fn solve_horizontal_vertical(input: &Input) -> Answer {
             prev_op,
             exit,
             &mut rng,
+            start_time,
+            route_budget_ms,
         ) else {
             break;
         };
