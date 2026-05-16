@@ -200,6 +200,187 @@ fn find_shortest_route(
     route
 }
 
+
+fn cell_id(n: usize, p: (usize, usize)) -> usize {
+    p.0 * n + p.1
+}
+
+fn compute_dist_to_exit(
+    n: usize,
+    belts: &[Vec<(usize, usize)>],
+    indices: &[Vec<Vec<Option<usize>>>],
+    exit: (usize, usize),
+) -> Vec<usize> {
+    let total = n * n;
+    let mut dist = vec![INF; total];
+    let mut que = VecDeque::new();
+    let s = cell_id(n, exit);
+    dist[s] = 0;
+    que.push_back(exit);
+
+    while let Some((i, j)) = que.pop_front() {
+        let cur_id = cell_id(n, (i, j));
+        let nd = dist[cur_id] + 1;
+        for m in 0..belts.len() {
+            let Some(p) = indices[m][i][j] else {
+                continue;
+            };
+            let l = belts[m].len();
+            for &dir in &[1_i32, -1_i32] {
+                let np = if dir == 1 { (p + 1) % l } else { (p + l - 1) % l };
+                let q = belts[m][np];
+                let qid = cell_id(n, q);
+                if dist[qid] == INF {
+                    dist[qid] = nd;
+                    que.push_back(q);
+                }
+            }
+        }
+    }
+    dist
+}
+
+fn moved_pos_by_op(
+    belts: &[Vec<(usize, usize)>],
+    indices: &[Vec<Vec<Option<usize>>>],
+    pos: (usize, usize),
+    op: Operation,
+) -> Option<(usize, usize)> {
+    let p = indices[op.m][pos.0][pos.1]?;
+    let l = belts[op.m].len();
+    let np = if op.d == 1 { (p + 1) % l } else { (p + l - 1) % l };
+    Some(belts[op.m][np])
+}
+
+fn future_weight(rank: usize) -> i64 {
+    // rank = v - need. 小さい番号ほど強く見る。
+    match rank {
+        0 => 0,
+        1 => 200,
+        2 => 150,
+        3..=5 => 100,
+        6..=10 => 50,
+        11..=20 => 20,
+        21..=50 => 8,
+        _ => 2,
+    }
+}
+
+fn evaluate_candidate_operation(
+    n: usize,
+    belts: &[Vec<(usize, usize)>],
+    indices: &[Vec<Vec<Option<usize>>>],
+    dist_to_exit: &[usize],
+    grid: &[Vec<Option<usize>>],
+    pos_of_box: &[Option<(usize, usize)>],
+    need: usize,
+    op: Operation,
+    prev_op: Option<Operation>,
+    exit: (usize, usize),
+) -> Option<i64> {
+    let total = n * n;
+    let cur_pos = pos_of_box[need]?;
+    let next_pos = moved_pos_by_op(belts, indices, cur_pos, op)?;
+    let cur_dist = dist_to_exit[cell_id(n, cur_pos)] as i64;
+    let next_dist = dist_to_exit[cell_id(n, next_pos)] as i64;
+    let need_delta = cur_dist - next_dist;
+
+    // 今搬出すべき箱を必ず搬出口へ近づける手だけ採用する。
+    // これにより、1手貪欲でも need は単調に出口へ進む。
+    if need_delta <= 0 {
+        return None;
+    }
+
+    let mut score = 100_000 * need_delta;
+    if next_pos == exit {
+        score += 10_000_000;
+    }
+
+    // この手で出口に来る箱が need なら強く加点。
+    // apply 後に grid[exit] へ入る値を直接見る。
+    if let Some(v) = grid[cur_pos.0][cur_pos.1] {
+        if v == need && next_pos == exit {
+            score += 10_000_000;
+        }
+    }
+
+    // 残りの前半、つまり need から残り半分程度までを見る。
+    let remaining = total - need;
+    let window = (remaining / 2).max(1);
+    let upper = (need + window).min(total - 1);
+
+    for v in need + 1..=upper {
+        let Some(p) = pos_of_box[v] else {
+            continue;
+        };
+        let old_dist = dist_to_exit[cell_id(n, p)] as i64;
+        let new_p = moved_pos_by_op(belts, indices, p, op).unwrap_or(p);
+        let new_dist = dist_to_exit[cell_id(n, new_p)] as i64;
+        let delta = old_dist - new_dist;
+        let w = future_weight(v - need);
+
+        if delta > 0 {
+            score += w * delta;
+        } else if delta < 0 {
+            score += w * delta; // 遠ざかる小さい箱には減点
+        }
+    }
+
+    // 同一ベルトの即逆回しは、未来評価で同点になったときに振動しやすいので軽く避ける。
+    if let Some(prev) = prev_op {
+        if prev.m == op.m && prev.d + op.d == 0 {
+            score -= 30;
+        }
+    }
+
+    Some(score)
+}
+
+fn select_weighted_greedy_operation(
+    n: usize,
+    belts: &[Vec<(usize, usize)>],
+    indices: &[Vec<Vec<Option<usize>>>],
+    dist_to_exit: &[usize],
+    grid: &[Vec<Option<usize>>],
+    pos_of_box: &[Option<(usize, usize)>],
+    need: usize,
+    prev_op: Option<Operation>,
+    exit: (usize, usize),
+) -> Option<Operation> {
+    let cur_pos = pos_of_box[need]?;
+    let mut best: Option<(i64, Operation)> = None;
+
+    // need が属する横ループ・縦ループだけを見る。
+    // それぞれ d=±1 のうち、need が搬出口距離を縮める向きが候補になる。
+    for m in 0..belts.len() {
+        if indices[m][cur_pos.0][cur_pos.1].is_none() {
+            continue;
+        }
+        for &d in &[1_i32, -1_i32] {
+            let op = Operation { m, d };
+            let Some(score) = evaluate_candidate_operation(
+                n,
+                belts,
+                indices,
+                dist_to_exit,
+                grid,
+                pos_of_box,
+                need,
+                op,
+                prev_op,
+                exit,
+            ) else {
+                continue;
+            };
+            if best.map_or(true, |(bs, _)| score > bs) {
+                best = Some((score, op));
+            }
+        }
+    }
+
+    best.map(|(_, op)| op)
+}
+
 fn apply_operation(
     belt: &[(usize, usize)],
     grid: &mut [Vec<Option<usize>>],
@@ -263,36 +444,51 @@ fn solve_horizontal_vertical(input: &Input) -> Answer {
         need += 1;
     }
 
+    let dist_to_exit = compute_dist_to_exit(n, &belts, &indices, exit);
+    let mut prev_op: Option<Operation> = None;
+
     while need < total && ops.len() < MAX_T {
-        let start = match pos_of_box[need] {
-            Some(p) => p,
+        if pos_of_box[need].is_none() {
+            need += 1;
+            continue;
+        }
+
+        // すでに搬出口にいる場合は、操作せずに搬出する。
+        if grid[exit.0][exit.1] == Some(need) {
+            grid[exit.0][exit.1] = None;
+            pos_of_box[need] = None;
+            need += 1;
+            continue;
+        }
+
+        let op = match select_weighted_greedy_operation(
+            n,
+            &belts,
+            &indices,
+            &dist_to_exit,
+            &grid,
+            &pos_of_box,
+            need,
+            prev_op,
+            exit,
+        ) {
+            Some(op) => op,
             None => {
-                need += 1;
-                continue;
+                // 通常は起きないが、評価候補が消えた場合は従来の最短路の先頭にフォールバックする。
+                let start = pos_of_box[need].expect("need must remain");
+                let route = find_shortest_route(n, &belts, &indices, start, exit);
+                if route.is_empty() {
+                    break;
+                }
+                route[0]
             }
         };
 
-        // 横/縦ペアループ上の実移動で、搬出口までの最短手順を取る。
-        // これはおおむね「縦で搬出口の行へ寄せる -> 横で搬出口列へ寄せる」またはその逆になる。
-        let route = find_shortest_route(n, &belts, &indices, start, exit);
-        if ops.len() + route.len() > MAX_T {
-            break;
-        }
+        apply_operation(&belts[op.m], &mut grid, &mut pos_of_box, op.d);
+        ops.push(op);
+        prev_op = Some(op);
 
-        for op in route {
-            apply_operation(&belts[op.m], &mut grid, &mut pos_of_box, op.d);
-            ops.push(op);
-
-            if grid[exit.0][exit.1] == Some(need) {
-                grid[exit.0][exit.1] = None;
-                pos_of_box[need] = None;
-                need += 1;
-                break;
-            }
-        }
-
-        // start == exit の場合など、route が空でも搬出できるようにする。
-        if need < total && grid[exit.0][exit.1] == Some(need) {
+        if grid[exit.0][exit.1] == Some(need) {
             grid[exit.0][exit.1] = None;
             pos_of_box[need] = None;
             need += 1;
@@ -329,7 +525,7 @@ fn main() {
     // simulator.py は stderr の最後から2行目を json.loads しているため、
     // eprintln! はこの 1 行だけにしておく。
     eprintln!(
-        "{{ \"score\": {}, \"turn\": {} }}",
+        "{{ \"score\": {}, \"turn\": {}  }}",
         score,
         ans.ops.len(),
     );
