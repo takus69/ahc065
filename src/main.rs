@@ -17,6 +17,41 @@ use std::collections::VecDeque;
 const N_FIXED: usize = 20;
 const MAX_T: usize = 100_000;
 const INF: usize = 1_000_000_000;
+const ROUTE_SA_TRIALS: usize = 40;
+const ROUTE_EXTRA_ALLOWANCE: usize = 6;
+const ROUTE_SEARCH_MAX_STEPS: usize = 80;
+
+#[derive(Clone, Debug)]
+struct XorShift {
+    x: u64,
+}
+
+impl XorShift {
+    fn new(seed: u64) -> Self {
+        Self { x: seed.max(1) }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.x;
+        x ^= x << 7;
+        x ^= x >> 9;
+        self.x = x;
+        x
+    }
+
+    fn next_usize(&mut self, n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            (self.next_u64() as usize) % n
+        }
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        const DEN: f64 = (1u64 << 53) as f64;
+        ((self.next_u64() >> 11) as f64) / DEN
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Input {
@@ -381,6 +416,257 @@ fn select_weighted_greedy_operation(
     best.map(|(_, op)| op)
 }
 
+
+fn collect_candidate_operations(
+    n: usize,
+    belts: &[Vec<(usize, usize)>],
+    indices: &[Vec<Vec<Option<usize>>>],
+    dist_to_exit: &[usize],
+    grid: &[Vec<Option<usize>>],
+    pos_of_box: &[Option<(usize, usize)>],
+    need: usize,
+    prev_op: Option<Operation>,
+    exit: (usize, usize),
+) -> Vec<(i64, Operation)> {
+    let Some(cur_pos) = pos_of_box[need] else {
+        return Vec::new();
+    };
+    let mut cand = Vec::new();
+
+    // 基本は need が乗っている横ループ・縦ループだけを見る。
+    // 各ループの d=±1 のうち、need が搬出口距離を縮めるものが候補。
+    for m in 0..belts.len() {
+        if indices[m][cur_pos.0][cur_pos.1].is_none() {
+            continue;
+        }
+        for &d in &[1_i32, -1_i32] {
+            let op = Operation { m, d };
+            if let Some(score) = evaluate_candidate_operation(
+                n,
+                belts,
+                indices,
+                dist_to_exit,
+                grid,
+                pos_of_box,
+                need,
+                op,
+                prev_op,
+                exit,
+            ) {
+                cand.push((score, op));
+            }
+        }
+    }
+
+    cand.sort_by(|a, b| b.0.cmp(&a.0));
+    cand
+}
+
+fn manhattan_to_exit(p: (usize, usize), exit: (usize, usize)) -> i64 {
+    p.0.abs_diff(exit.0) as i64 + p.1.abs_diff(exit.1) as i64
+}
+
+fn route_future_weight(rank: usize) -> i64 {
+    match rank {
+        1 => 200,
+        2 => 150,
+        3 => 110,
+        4 => 80,
+        5 => 60,
+        6 => 45,
+        7 => 35,
+        8 => 25,
+        9 => 18,
+        10 => 12,
+        _ => 0,
+    }
+}
+
+fn evaluate_after_route(
+    n: usize,
+    pos_of_box: &[Option<(usize, usize)>],
+    need: usize,
+    route_len: usize,
+    exit: (usize, usize),
+) -> i64 {
+    // 小さいほど良い。今の1個を遅らせすぎないよう、手数にも明確なコストを入れる。
+    let total = n * n;
+    let mut cost = route_len as i64 * 700;
+    for rank in 1..=10 {
+        let v = need + rank;
+        if v >= total {
+            break;
+        }
+        if let Some(p) = pos_of_box[v] {
+            cost += route_future_weight(rank) * manhattan_to_exit(p, exit);
+        }
+    }
+    cost
+}
+
+fn choose_operation_from_candidates(
+    cand: &[(i64, Operation)],
+    rng: &mut XorShift,
+    randomized: bool,
+) -> Option<Operation> {
+    if cand.is_empty() {
+        return None;
+    }
+    if !randomized || cand.len() == 1 {
+        return Some(cand[0].1);
+    }
+
+    // 上位候補から少しランダムに選ぶ。上位ほど選ばれやすいようにする。
+    let k = cand.len().min(4);
+    let mut best_idx = rng.next_usize(k);
+    // 2回引いて順位が良い方を採用する簡易トーナメント。
+    let other = rng.next_usize(k);
+    if other < best_idx {
+        best_idx = other;
+    }
+    Some(cand[best_idx].1)
+}
+
+fn build_route_until_need_removed(
+    n: usize,
+    belts: &[Vec<(usize, usize)>],
+    indices: &[Vec<Vec<Option<usize>>>],
+    dist_to_exit: &[usize],
+    grid0: &[Vec<Option<usize>>],
+    pos0: &[Option<(usize, usize)>],
+    need: usize,
+    prev_op0: Option<Operation>,
+    exit: (usize, usize),
+    rng: &mut XorShift,
+    randomized: bool,
+    max_steps: usize,
+) -> Option<(Vec<Operation>, Vec<Vec<Option<usize>>>, Vec<Option<(usize, usize)>>, Option<Operation>)> {
+    let mut grid = grid0.to_vec();
+    let mut pos_of_box = pos0.to_vec();
+    let mut prev_op = prev_op0;
+    let mut route = Vec::new();
+
+    if grid[exit.0][exit.1] == Some(need) {
+        grid[exit.0][exit.1] = None;
+        pos_of_box[need] = None;
+        return Some((route, grid, pos_of_box, prev_op));
+    }
+
+    for _ in 0..max_steps {
+        let cand = collect_candidate_operations(
+            n,
+            belts,
+            indices,
+            dist_to_exit,
+            &grid,
+            &pos_of_box,
+            need,
+            prev_op,
+            exit,
+        );
+
+        let op = match choose_operation_from_candidates(&cand, rng, randomized) {
+            Some(op) => op,
+            None => {
+                // 念のため、候補が消えたら最短路の先頭にフォールバック。
+                let start = pos_of_box[need]?;
+                let shortest = find_shortest_route(n, belts, indices, start, exit);
+                if shortest.is_empty() {
+                    return None;
+                }
+                shortest[0]
+            }
+        };
+
+        apply_operation(&belts[op.m], &mut grid, &mut pos_of_box, op.d);
+        route.push(op);
+        prev_op = Some(op);
+
+        if grid[exit.0][exit.1] == Some(need) {
+            grid[exit.0][exit.1] = None;
+            pos_of_box[need] = None;
+            return Some((route, grid, pos_of_box, prev_op));
+        }
+    }
+
+    None
+}
+
+fn select_route_by_local_sa(
+    n: usize,
+    belts: &[Vec<(usize, usize)>],
+    indices: &[Vec<Vec<Option<usize>>>],
+    dist_to_exit: &[usize],
+    grid: &[Vec<Option<usize>>],
+    pos_of_box: &[Option<(usize, usize)>],
+    need: usize,
+    prev_op: Option<Operation>,
+    exit: (usize, usize),
+    rng: &mut XorShift,
+) -> Option<(Vec<Operation>, Vec<Vec<Option<usize>>>, Vec<Option<(usize, usize)>>, Option<Operation>)> {
+    let base = build_route_until_need_removed(
+        n,
+        belts,
+        indices,
+        dist_to_exit,
+        grid,
+        pos_of_box,
+        need,
+        prev_op,
+        exit,
+        rng,
+        false,
+        ROUTE_SEARCH_MAX_STEPS,
+    )?;
+    let base_len = base.0.len();
+    let max_steps = (base_len + ROUTE_EXTRA_ALLOWANCE).min(ROUTE_SEARCH_MAX_STEPS);
+
+    let mut cur = base.clone();
+    let mut cur_cost = evaluate_after_route(n, &cur.2, need, cur.0.len(), exit);
+    let mut best = cur.clone();
+    let mut best_cost = cur_cost;
+
+    for trial in 0..ROUTE_SA_TRIALS {
+        let cand = match build_route_until_need_removed(
+            n,
+            belts,
+            indices,
+            dist_to_exit,
+            grid,
+            pos_of_box,
+            need,
+            prev_op,
+            exit,
+            rng,
+            true,
+            max_steps,
+        ) {
+            Some(v) => v,
+            None => continue,
+        };
+
+        // 遠回りしすぎる搬出は評価以前に捨てる。
+        if cand.0.len() > base_len + ROUTE_EXTRA_ALLOWANCE {
+            continue;
+        }
+
+        let cand_cost = evaluate_after_route(n, &cand.2, need, cand.0.len(), exit);
+        let temp = 2500.0 * (1.0 - trial as f64 / ROUTE_SA_TRIALS as f64) + 50.0;
+        let accept = cand_cost < cur_cost
+            || rng.next_f64() < (((cur_cost - cand_cost) as f64) / temp).exp();
+        if accept {
+            cur = cand.clone();
+            cur_cost = cand_cost;
+        }
+        if cand_cost < best_cost {
+            best = cand;
+            best_cost = cand_cost;
+        }
+    }
+
+    Some(best)
+}
+
 fn apply_operation(
     belt: &[(usize, usize)],
     grid: &mut [Vec<Option<usize>>],
@@ -446,6 +732,7 @@ fn solve_horizontal_vertical(input: &Input) -> Answer {
 
     let dist_to_exit = compute_dist_to_exit(n, &belts, &indices, exit);
     let mut prev_op: Option<Operation> = None;
+    let mut rng = XorShift::new(0x9e37_79b9_7f4a_7c15 ^ input.a[0][0] as u64);
 
     while need < total && ops.len() < MAX_T {
         if pos_of_box[need].is_none() {
@@ -461,7 +748,7 @@ fn solve_horizontal_vertical(input: &Input) -> Answer {
             continue;
         }
 
-        let op = match select_weighted_greedy_operation(
+        let Some((route, next_grid, next_pos_of_box, next_prev_op)) = select_route_by_local_sa(
             n,
             &belts,
             &indices,
@@ -471,28 +758,20 @@ fn solve_horizontal_vertical(input: &Input) -> Answer {
             need,
             prev_op,
             exit,
-        ) {
-            Some(op) => op,
-            None => {
-                // 通常は起きないが、評価候補が消えた場合は従来の最短路の先頭にフォールバックする。
-                let start = pos_of_box[need].expect("need must remain");
-                let route = find_shortest_route(n, &belts, &indices, start, exit);
-                if route.is_empty() {
-                    break;
-                }
-                route[0]
-            }
+            &mut rng,
+        ) else {
+            break;
         };
 
-        apply_operation(&belts[op.m], &mut grid, &mut pos_of_box, op.d);
-        ops.push(op);
-        prev_op = Some(op);
-
-        if grid[exit.0][exit.1] == Some(need) {
-            grid[exit.0][exit.1] = None;
-            pos_of_box[need] = None;
-            need += 1;
+        if ops.len() + route.len() > MAX_T {
+            break;
         }
+
+        ops.extend(route);
+        grid = next_grid;
+        pos_of_box = next_pos_of_box;
+        prev_op = next_prev_op;
+        need += 1;
     }
 
     Answer { belts, ops, removed: need }
@@ -520,8 +799,6 @@ fn main() {
     print_answer(&ans);
 
     let score = calc_score(input.n, ans.removed, ans.ops.len());
-    let e = input.n * input.n - ans.removed;
-
     // simulator.py は stderr の最後から2行目を json.loads しているため、
     // eprintln! はこの 1 行だけにしておく。
     eprintln!(
