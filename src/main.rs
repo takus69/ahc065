@@ -26,6 +26,9 @@ const FALLBACK_COMPARE_MS: u128 = 1800;
 const FALLBACK_ROUTE_BUDGET_MS: u128 = 2;
 const HARD_TIME_LIMIT_MS: u128 = 1980;
 const TIME_CHECK_INTERVAL: usize = 4;
+// 乱数は提出・ローカル比較で再現できるように固定 seed から作る。
+// 入力盤面 hash も混ぜるので、ケースごとには異なるが同じケースでは同じ系列になる。
+const RNG_SEED: u64 = 0x1234_5678_9abc_def0;
 
 #[derive(Clone, Debug)]
 struct XorShift {
@@ -59,6 +62,22 @@ impl XorShift {
     }
 }
 
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn fixed_seed_from_input(input: &Input) -> u64 {
+    let mut h = RNG_SEED ^ ((input.n as u64) << 32);
+    for row in &input.a {
+        for &v in row {
+            h = splitmix64(h ^ v as u64);
+        }
+    }
+    h.max(1)
+}
 
 fn elapsed_ms(start_time: Instant) -> u128 {
     start_time.elapsed().as_millis()
@@ -796,7 +815,7 @@ fn solve_horizontal_vertical(input: &Input) -> Answer {
 
     let dist_to_exit = compute_dist_to_exit(n, &belts, &indices, exit);
     let mut prev_op: Option<Operation> = None;
-    let mut rng = XorShift::new(0x9e37_79b9_7f4a_7c15 ^ input.a[0][0] as u64);
+    let mut rng = XorShift::new(fixed_seed_from_input(input));
 
     while need < total && ops.len() < MAX_T {
         if is_time_over(start_time) {
